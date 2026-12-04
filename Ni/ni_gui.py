@@ -17,7 +17,7 @@ from matplotlib.figure import Figure
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor, QFont
 from PyQt6.QtWidgets import (
-    QApplication, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
+    QApplication, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QSpinBox,
     QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
@@ -77,6 +77,7 @@ class MainWindow(QMainWindow):
         tabs.addTab(self._tab_data(), "② 실험 데이터")
         tabs.addTab(self._tab_predict(), "③ 입경 예측")
         tabs.addTab(self._tab_history(), "④ 최적화 이력")
+        tabs.addTab(self._tab_compare(), "⑤ 모델 비교")
         self.setCentralWidget(tabs)
         self.statusBar()
         self.refresh()
@@ -99,6 +100,12 @@ class MainWindow(QMainWindow):
         b3 = QPushButton("선택 레시피 가상 실험"); b3.clicked.connect(self.on_virtual)
         b4 = QPushButton("자동 최적화 데모"); b4.clicked.connect(self.on_demo)
         self.demo_n = QSpinBox(); self.demo_n.setRange(1, 50); self.demo_n.setValue(15)
+        self.model_combo = QComboBox()
+        for key, (label, _) in m.MODELS.items():
+            self.model_combo.addItem(label, key)
+        self.model_combo.setToolTip("입경을 예측하고 다음 실험을 고를 AI 모델")
+        self.model_combo.currentIndexChanged.connect(self.on_model_changed)
+        bar.addWidget(QLabel("AI 모델")); bar.addWidget(self.model_combo)
         bar.addWidget(QLabel("추천 개수")); bar.addWidget(self.k_spin)
         for b in (b1, b2, b3):
             bar.addWidget(b)
@@ -181,7 +188,8 @@ class MainWindow(QMainWindow):
     def on_demo(self):
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            df = m.run_closed_loop(self.demo_n.value(), self.store, seed=len(self.store.load()))
+            df = m.run_closed_loop(self.demo_n.value(), self.store, seed=len(self.store.load()),
+                                   model=self.opt.model_key)
         finally:
             QApplication.restoreOverrideCursor()
         err = (df["size_nm"] - m.TARGET_NM).abs()
@@ -263,7 +271,7 @@ class MainWindow(QMainWindow):
 
     def update_prediction(self):
         fig = self.pred_chart.figure; fig.clear()
-        if self.opt.gp is None:
+        if not self.opt.fitted:
             self.pred_label.setText("실험 데이터 3건 이상 필요"); self.pred_chart.canvas.draw(); return
         x = np.array([sb.value() for sb in self.pred_boxes.values()])
         med, lo, hi = (float(v[0]) for v in self.opt.predict(x))
@@ -316,7 +324,79 @@ class MainWindow(QMainWindow):
         self.update_prediction()
         self.update_history(df)
         best = "" if not len(df) else f" · 최소 오차 {(df['size_nm'] - m.TARGET_NM).abs().min():.2f} nm"
-        self.statusBar().showMessage(f"실험 데이터 {len(df)}건{best}")
+        self.statusBar().showMessage(f"[{self.opt.model_name}] 실험 데이터 {len(df)}건{best}")
+
+    # ---------------- 모델 선택 / ⑤ 비교 ----------------
+    def on_model_changed(self):
+        key = self.model_combo.currentData()
+        if key and key != self.opt.model_key:
+            self.opt.set_model(key)
+            self.suggestions = []
+            self.sug_table.setRowCount(0)
+            self.proc_text.clear()
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                self.refresh()
+            finally:
+                QApplication.restoreOverrideCursor()
+
+    def _tab_compare(self):
+        w = QWidget(); lay = QVBoxLayout(w)
+        bar = QHBoxLayout()
+        self.cv_k = QSpinBox(); self.cv_k.setRange(2, 20); self.cv_k.setValue(5)
+        b = QPushButton("4개 모델 교차검증 비교"); b.clicked.connect(self.on_compare)
+        self.cv_use = QPushButton("1위 모델로 바꾸기"); self.cv_use.setEnabled(False)
+        self.cv_use.clicked.connect(self.on_use_best_model)
+        bar.addWidget(QLabel("겹 수(k)")); bar.addWidget(self.cv_k); bar.addWidget(b); bar.addWidget(self.cv_use)
+        bar.addStretch(); lay.addLayout(bar)
+        info = QLabel("현재 실험 데이터를 k개로 나눠 번갈아 학습·검증합니다. RMSE·MAE·MAPE가 낮을수록, "
+                      "R²가 1에 가까울수록, "
+                      "95% 구간 포함률이 95%에 가까울수록 예측과 불확실성이 믿을 만합니다.")
+        info.setWordWrap(True); lay.addWidget(info)
+        self.cv_table = QTableWidget(); lay.addWidget(self.cv_table)
+        self.cv_chart = Chart(); lay.addWidget(self.cv_chart)
+        self.cv_best = None
+        return w
+
+    def on_compare(self):
+        df = self.store.load()
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            res = m.cross_validate(df, k=self.cv_k.value())
+        except ValueError as e:
+            QMessageBox.information(self, "안내", str(e)); return
+        finally:
+            QApplication.restoreOverrideCursor()
+        cols = ["모델", "RMSE(nm)", "MAE(nm)", "MAPE(%)", "R²", "±2nm 적중률(%)", "95%구간 포함률(%)", "시간(초)"]
+        rows = [[r["모델"], *[float(r[c]) for c in cols[1:]]] for _, r in res.iterrows()]
+        fill_table(self.cv_table, ["순위", *cols], [[i + 1, *row] for i, row in enumerate(rows)],
+                   highlight=lambda i: i == 0)
+        self.cv_best = res.loc[0, "key"]
+        self.cv_use.setEnabled(self.cv_best != self.opt.model_key)
+        self.cv_use.setText(f"1위 모델로 바꾸기 ({res.loc[0, '모델']})")
+        fig = self.cv_chart.figure; fig.clear()
+        colors = ["#2a9d8f" if k == self.opt.model_key else "#8d99ae" for k in res["key"]][::-1]
+        names = [n.replace(" (2차)", "") for n in res["모델"]][::-1]
+        metrics = [("RMSE(nm)", "RMSE (nm) ↓"), ("MAE(nm)", "MAE (nm) ↓"),
+                   ("MAPE(%)", "MAPE (%) ↓"), ("R²", "R² ↑ (1이 최고)")]
+        for i, (col, title) in enumerate(metrics):
+            ax = fig.add_subplot(2, 2, i + 1)
+            vals = res[col][::-1].to_numpy()
+            ax.barh(names, vals, color=colors)
+            ax.set_title(title, fontsize=10)
+            ax.tick_params(labelsize=8)
+            if col == "R²":
+                ax.axvline(0, color="#555", lw=0.8)
+                ax.set_xlim(min(0, vals.min() * 1.1), 1)
+            if i % 2:
+                ax.set_yticklabels([])
+        fig.suptitle(f"{len(df)}건 {min(self.cv_k.value(), len(df))}-겹 교차검증 (초록=현재 모델)", fontsize=11)
+        self.cv_chart.canvas.draw()
+
+    def on_use_best_model(self):
+        if self.cv_best:
+            self.model_combo.setCurrentIndex(self.model_combo.findData(self.cv_best))
+            self.cv_use.setEnabled(False)
 
 
 def main():

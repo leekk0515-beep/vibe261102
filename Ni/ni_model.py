@@ -3,22 +3,26 @@
 
 - 공정 변수 정의 / 시약 투입량 환산 / 실험 절차 생성
 - 가상 반응기 시뮬레이터 (실제 데이터가 없을 때 데모·검증용)
-- 가우시안 프로세스(Matérn 5/2 ARD) 대리모델 — numpy/scipy만 사용
+- 입경 예측 대리모델 4종 (ni_surrogates.py): Gaussian Process, Polynomial Regression,
+  Random Forest, XGBoost — 사용자가 선택
 - 베이지안 최적화 (목표 입경 40 nm에 대한 Monte-Carlo 기대 개선)
+- 모델 비교 (k-겹 교차검증)
 - 실험 데이터 CSV 저장소
 """
 
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import minimize
 from scipy.stats import qmc
+
+from ni_surrogates import DEFAULT_MODEL, MODELS, GaussianProcess, make_model, model_label  # noqa: F401
 
 TARGET_NM = 40.0
 TOLERANCE_NM = 2.0
@@ -154,66 +158,7 @@ class VirtualReactor:
 
 
 # ---------------------------------------------------------------------------
-# 3. 가우시안 프로세스
-# ---------------------------------------------------------------------------
-
-def _matern52(A, B, ls, var):
-    d = np.sqrt(np.maximum(((A[:, None, :] - B[None, :, :]) / ls) ** 2, 0).sum(-1))
-    s5 = math.sqrt(5) * d
-    return var * (1 + s5 + 5 / 3 * d ** 2) * np.exp(-s5)
-
-
-class GaussianProcess:
-    """입력 X∈[0,1]^d, 출력 y(표준화) 에 대한 Matérn 5/2 ARD GP"""
-
-    def __init__(self):
-        self.fitted = False
-
-    def fit(self, X: np.ndarray, y: np.ndarray, restarts: int = 6, seed: int = 0):
-        self.X = np.asarray(X, float)
-        self.y_mean, self.y_std = y.mean(), y.std() or 1.0
-        self.y = (y - self.y_mean) / self.y_std
-        dim = self.X.shape[1]
-        rng = np.random.default_rng(seed)
-
-        def nll(theta):
-            ls, var, noise = np.exp(theta[:dim]), np.exp(theta[dim]), np.exp(theta[dim + 1])
-            K = _matern52(self.X, self.X, ls, var) + (noise + 1e-8) * np.eye(len(self.X))
-            try:
-                L = np.linalg.cholesky(K)
-            except np.linalg.LinAlgError:
-                return 1e10
-            a = np.linalg.solve(L.T, np.linalg.solve(L, self.y))
-            return 0.5 * self.y @ a + np.log(np.diag(L)).sum()
-
-        bounds = [(math.log(0.05), math.log(5.0))] * dim + [
-            (math.log(0.05), math.log(10.0)), (math.log(1e-4), math.log(0.5))]
-        best = None
-        for i in range(restarts):
-            x0 = ([math.log(0.5)] * dim + [0.0, math.log(0.01)]) if i == 0 else \
-                [rng.uniform(lo, hi) for lo, hi in bounds]
-            res = minimize(nll, x0, method="L-BFGS-B", bounds=bounds)
-            if best is None or res.fun < best.fun:
-                best = res
-        t = best.x
-        self.ls, self.var, self.noise = np.exp(t[:dim]), np.exp(t[dim]), np.exp(t[dim + 1])
-        K = _matern52(self.X, self.X, self.ls, self.var) + (self.noise + 1e-8) * np.eye(len(self.X))
-        self.L = np.linalg.cholesky(K)
-        self.alpha = np.linalg.solve(self.L.T, np.linalg.solve(self.L, self.y))
-        self.fitted = True
-        return self
-
-    def predict(self, Xs: np.ndarray):
-        """(평균, 표준편차) — 원래 y 스케일"""
-        Ks = _matern52(np.asarray(Xs, float), self.X, self.ls, self.var)
-        mu = Ks @ self.alpha
-        v = np.linalg.solve(self.L, Ks.T)
-        var = np.maximum(self.var - (v ** 2).sum(0), 1e-12)
-        return mu * self.y_std + self.y_mean, np.sqrt(var) * self.y_std
-
-
-# ---------------------------------------------------------------------------
-# 4. 베이지안 최적화
+# 3. 베이지안 최적화
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -226,26 +171,44 @@ class Suggestion:
     kind: str             # "초기설계" / "EI" / "최종"
 
 
+MIN_TRAIN = 3  # 모델 학습에 필요한 최소 실험 수
+
+
 class NiOptimizer:
-    def __init__(self, target_nm: float = TARGET_NM, seed: int = 0):
+    """model: "gp" | "poly" | "rf" | "xgb" (ni_surrogates.MODELS)"""
+
+    def __init__(self, target_nm: float = TARGET_NM, seed: int = 0, model: str = DEFAULT_MODEL):
         self.target = target_nm
         self.rng = np.random.default_rng(seed)
-        self.gp: GaussianProcess | None = None
+        self.set_model(model)
         self._z = self.rng.standard_normal(256)  # MC 표본 고정 → 결정적 결과
+
+    def set_model(self, key: str):
+        make_model(key)  # 키 검증
+        self.model_key = key
+        self.model = None
+
+    @property
+    def model_name(self) -> str:
+        return model_label(self.model_key)
+
+    @property
+    def fitted(self) -> bool:
+        return self.model is not None
 
     # -- 학습 --
     def fit(self, df: pd.DataFrame) -> bool:
-        if len(df) < 3:
-            self.gp = None
+        if len(df) < MIN_TRAIN:
+            self.model = None
             return False
         X = to_unit(df[VAR_KEYS].to_numpy(float))
         y = np.log(df["size_nm"].to_numpy(float))
-        self.gp = GaussianProcess().fit(X, y)
+        self.model = make_model(self.model_key).fit(X, y)
         return True
 
     def predict(self, x_raw: np.ndarray):
         """입경 예측 (중앙값, 95% 하한, 95% 상한) nm"""
-        mu, sd = self.gp.predict(to_unit(np.atleast_2d(x_raw)))
+        mu, sd = self.model.predict(to_unit(np.atleast_2d(x_raw)))
         return np.exp(mu), np.exp(mu - 1.96 * sd), np.exp(mu + 1.96 * sd)
 
     # -- 후보 --
@@ -261,7 +224,7 @@ class NiOptimizer:
         return U
 
     def _ei(self, U: np.ndarray, best_err: float) -> np.ndarray:
-        mu, sd = self.gp.predict(U)
+        mu, sd = self.model.predict(U)
         d = np.exp(mu[:, None] + sd[:, None] * self._z[None, :])
         err = np.abs(d - self.target)
         return np.maximum(best_err - err, 0).mean(1)
@@ -277,7 +240,7 @@ class NiOptimizer:
 
     def _make(self, u, score, kind, proc):
         x = from_unit(u)
-        if self.gp is not None:
+        if self.model is not None:
             m, lo, hi = (float(v[0]) for v in self.predict(x))
         else:
             m = lo = hi = float("nan")
@@ -303,15 +266,54 @@ class NiOptimizer:
         if not self.fit(df):
             return None
         U = self._candidates(df, 8000)
-        mu, sd = self.gp.predict(U)
+        mu, sd = self.model.predict(U)
         med = np.exp(mu)
         score = np.abs(med - self.target) + kappa * med * sd  # 불확실성(nm 환산) 패널티
         i = int(np.argmin(score))
         return self._make(U[i], score[i], "최종", proc or ProcessConditions())
 
 
+def cross_validate(df: pd.DataFrame, keys=None, k: int = 5, seed: int = 0) -> pd.DataFrame:
+    """k-겹 교차검증으로 모델별 입경 예측 정확도를 비교합니다.
+    반환 열: 모델, RMSE(nm), MAE(nm), MAPE(%), R², ±2nm 적중률(%), 95%구간 포함률(%), 시간(초)
+
+    - RMSE  : 오차 제곱 평균의 제곱근 (큰 오차에 민감), nm
+    - MAE   : 오차 절댓값 평균, nm
+    - MAPE  : |오차| / 실제 입경 의 평균, %
+    - R²    : 1 − Σ오차² / Σ(실제 − 평균)²  (1에 가까울수록 좋음, 0 이하면 평균값으로 찍는 것보다 못함)
+    모두 교차검증에서 학습에 쓰지 않은 실험의 입경(nm)으로 계산합니다."""
+    keys = list(keys or MODELS)
+    n = len(df)
+    if n < 5:
+        raise ValueError("모델 비교에는 실험 데이터가 5건 이상 필요합니다.")
+    X = to_unit(df[VAR_KEYS].to_numpy(float))
+    y = np.log(df["size_nm"].to_numpy(float))
+    folds = np.array_split(np.random.default_rng(seed).permutation(n), min(k, n))
+    out = []
+    for key in keys:
+        pred, lo, hi = np.empty(n), np.empty(n), np.empty(n)
+        t0 = time.perf_counter()
+        for test in folds:
+            train = np.setdiff1d(np.arange(n), test)
+            mu, sd = make_model(key).fit(X[train], y[train]).predict(X[test])
+            pred[test], lo[test], hi[test] = np.exp(mu), np.exp(mu - 1.96 * sd), np.exp(mu + 1.96 * sd)
+        true = np.exp(y)
+        err = pred - true
+        out.append({
+            "key": key, "모델": model_label(key),
+            "RMSE(nm)": float(np.sqrt(np.mean(err ** 2))),
+            "MAE(nm)": float(np.mean(np.abs(err))),
+            "MAPE(%)": float(np.mean(np.abs(err) / true) * 100),
+            "R²": float(1 - np.sum(err ** 2) / max(np.sum((true - true.mean()) ** 2), 1e-12)),
+            "±2nm 적중률(%)": float(np.mean(np.abs(err) <= TOLERANCE_NM) * 100),
+            "95%구간 포함률(%)": float(np.mean((true >= lo) & (true <= hi)) * 100),
+            "시간(초)": time.perf_counter() - t0,
+        })
+    return pd.DataFrame(out).sort_values("RMSE(nm)").reset_index(drop=True)
+
+
 # ---------------------------------------------------------------------------
-# 5. 실험 데이터 저장소
+# 4. 실험 데이터 저장소
 # ---------------------------------------------------------------------------
 
 COLUMNS = ["id", "source", *VAR_KEYS, "rpm", "mix_min", "reaction_min", "temp_c",
@@ -361,20 +363,20 @@ class ExperimentStore:
 
 
 # ---------------------------------------------------------------------------
-# 6. 자동 최적화 루프 (가상 반응기)
+# 5. 자동 최적화 루프 (가상 반응기)
 # ---------------------------------------------------------------------------
 
 def run_closed_loop(rounds: int = 15, store: ExperimentStore | None = None,
-                    seed: int = 0, callback=None) -> pd.DataFrame:
+                    seed: int = 0, callback=None, model: str = DEFAULT_MODEL) -> pd.DataFrame:
     """추천 → 가상 실험 → 기록을 rounds회 반복. 목표 ±허용오차 도달 시 조기 종료."""
     store = store or ExperimentStore()
     reactor = VirtualReactor(seed=seed)
-    opt = NiOptimizer(seed=seed)
+    opt = NiOptimizer(seed=seed, model=model)
     df = store.load()
     for i in range(rounds):
         s = opt.suggest(df, k=1)[0]
         size = reactor.run(s.recipe)
-        df = store.add(s.recipe, size, source="virtual", note=f"auto {s.kind}")
+        df = store.add(s.recipe, size, source="virtual", note=f"auto {s.kind} [{model}]")
         if callback:
             callback(i + 1, s, size)
         if abs(size - TARGET_NM) <= TOLERANCE_NM and s.kind == "EI":
